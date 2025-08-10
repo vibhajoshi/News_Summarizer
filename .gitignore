@@ -8,6 +8,11 @@ __pycache__/
 
 # Environment variables
 .env
+.cache/
+*.bin
+*.h5
+*.pth
+
 
 # System files
 .DS_Store
