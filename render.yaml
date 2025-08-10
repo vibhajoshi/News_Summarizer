@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: bartsummarizer
+    env: python
+    region: singapore  # or choose closest to your users
+    buildCommand: |
+      pip install -r requirements.txt
+      python -m nltk.downloader punkt
+      python -m nltk.downloader stopwords
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --timeout 120 --preload app:app
+    plan: standard
+    envVars:
+      - key: TRANSFORMERS_CACHE
+        value: /opt/render/.cache/huggingface
+      - key: HF_HOME
+        value: /opt/render/.cache/huggingface
+    disk:
+      name: summarizer-cache
+      mountPath: /opt/render/.cache
+      sizeGB: 5

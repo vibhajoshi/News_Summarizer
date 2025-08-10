@@ -8,6 +8,9 @@ import requests
 from bs4 import BeautifulSoup
 import re
 from heapq import nlargest
+from functools import lru_cache
+import os
+
 
 # Download NLTK data
 nltk.download('punkt')
@@ -17,6 +20,31 @@ nltk.download('stopwords')
 bert_summarizer = None
 MAX_INPUT_LENGTH = 10000  # characters
 TARGET_SUMMARY_LENGTH = 100  # words
+summarizer = pipeline("summarization", model="facebook/bart-large-cnn")
+
+@lru_cache(maxsize=1)
+def get_summarizer():
+    """Cache the summarizer model with multiple fallback options"""
+    models_to_try = [
+        ("sshleifer/distilbart-cnn-12-6", {"device": -1}),  # First try smaller model
+        ("facebook/bart-large-cnn", {"device": -1}),        # Then original choice
+        ("t5-small", {"device": -1})                        # Final fallback
+    ]
+    
+    for model_name, kwargs in models_to_try:
+        try:
+            print(f"Attempting to load model: {model_name}")
+            return pipeline(
+                "summarization",
+                model=model_name,
+                **kwargs
+            )
+        except Exception as e:
+            print(f"Failed to load {model_name}: {str(e)[:200]}")  # Truncate long error messages
+    
+    print("All model loading attempts failed")
+    return None
+
 
 def clean_text(text):
     """More aggressive cleaning for better summarization"""
@@ -32,50 +60,26 @@ def truncate_text(text, max_length=MAX_INPUT_LENGTH):
     return text[:max_length] if len(text) > max_length else text
 
 def fetch_article_content(url):
+    """Fetch and clean article content from URL"""
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-            'Accept-Language': 'en-US,en;q=0.9'
-        }
-        response = requests.get(url, headers=headers, timeout=15)
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        response = requests.get(url, headers=headers, timeout=10)
         soup = BeautifulSoup(response.text, 'html.parser')
         
         # Remove unwanted elements
-        for element in soup(['script', 'style', 'nav', 'footer', 'iframe', 'noscript']):
+        for element in soup(['script', 'style', 'nav', 'footer']):
             element.decompose()
         
-        # Priority selectors for main content
-        selectors = [
-            'article', 
-            '[itemprop="articleBody"]',
-            '.article-content',
-            '.post-content',
-            '#article-body',
-            '.story-content',
-            '.article-text',
-            'main'
-        ]
+        # Get main content
+        article = soup.find('article') or soup.find('main') or soup
+        text = article.get_text()
         
-        for selector in selectors:
-            elements = soup.select(selector)
-            if elements:
-                text = ' '.join([elem.get_text() for elem in elements])
-                return clean_text(truncate_text(text))
-        
-        # Fallback strategies
-        fallbacks = [
-            ('p', lambda: ' '.join([p.get_text() for p in soup.find_all('p')])),
-            ('body', lambda: soup.body.get_text())
-        ]
-        
-        for _, fallback in fallbacks:
-            text = fallback()
-            if len(word_tokenize(text)) > 50:  # Minimum meaningful content
-                return clean_text(truncate_text(text))
-        
-        return None
+        # Clean text
+        text = re.sub(r'\s+', ' ', text)  # Normalize whitespace
+        text = re.sub(r'<[^>]+>', '', text)  # Remove HTML tags
+        return text.strip()
     except Exception as e:
-        print(f"Error fetching article content: {e}")
+        print(f"Error fetching article: {e}")
         return None
 
 def tfidf_summarize(text, word_limit=TARGET_SUMMARY_LENGTH):
@@ -152,34 +156,33 @@ def bert_summarize(text, word_limit=TARGET_SUMMARY_LENGTH):
         print(f"Error in BERT summarization: {e}")
         return None
 
+
 def summarize_article(url):
-    """Main summarization pipeline with strict length enforcement"""
-    article_text = fetch_article_content(url)
-    if not article_text or len(word_tokenize(article_text)) < 50:
-        return "Insufficient content for summarization."
+    """Main summarization function with proper error handling"""
+    # First get article content
+    text = fetch_article_content(url)
+    if not text or len(text.split()) < 50:
+        return "Could not fetch sufficient article content."
     
-    # Attempt summarization with fallbacks
-    summary = None
-    methods = [
-        ("BERT", lambda: bert_summarize(article_text)),
-        ("TextRank", lambda: textrank_summarize(article_text, word_count=TARGET_SUMMARY_LENGTH)),
-        ("TF-IDF", lambda: tfidf_summarize(article_text))
-    ]
+    # Then get summarizer
+    summarizer = get_summarizer()
+    if not summarizer:
+        return "Summarization service unavailable"
     
-    for name, method in methods:
-        try:
-            summary = method()
-            if summary and 30 <= len(word_tokenize(summary)) <= 150:
-                break
-        except Exception as e:
-            print(f"{name} summarization failed: {e}")
+    # Adjust lengths based on input
+    words = text.split()
+    max_length = min(130, len(words)//2)
+    min_length = min(30, max_length//2)
     
-    # Final length validation
-    if summary:
-        words = word_tokenize(summary)
-        if len(words) > 150:
-            summary = ' '.join(words[:150])
-        elif len(words) < 30:
-            summary = None
-    
-    return summary if summary else "Could not generate a sufficiently concise summary."
+    try:
+        summary = summarizer(
+            text,
+            max_length=max_length,
+            min_length=min_length,
+            do_sample=False,
+            truncation=True
+        )
+        return summary[0]['summary_text']
+    except Exception as e:
+        print(f"Summarization error: {e}")
+        return "Error generating summary"
